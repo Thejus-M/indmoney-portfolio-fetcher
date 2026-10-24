@@ -23,8 +23,8 @@ async def _probe(tool: str | None, arguments: dict) -> int:
             tools = (await client.list_tools()).tools
             print(f"{len(tools)} tools on {config.MCP_URL}:\n")
             for t in sorted(tools, key=lambda t: t.name):
-                required = (t.inputSchema or {}).get("required", [])
-                props = list((t.inputSchema or {}).get("properties", {}))
+                required = (t.input_schema or {}).get("required", [])
+                props = list((t.input_schema or {}).get("properties", {}))
                 print(f"  {t.name}")
                 if t.description:
                     print(f"      {t.description.strip().splitlines()[0][:110]}")

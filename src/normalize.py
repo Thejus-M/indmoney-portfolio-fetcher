@@ -1,13 +1,23 @@
 """Turning INDmoney's MCP responses into the row dicts txdb.portfolio takes.
 
-The server's own field names are not published anywhere this project can
-cite, and they will drift. So nothing here indexes a key directly: every
-value goes through `pick`, which tries the names that have been seen or
-are plausible, and the shape of a response goes through `rows`, which
-copes with a bare list, a wrapper object, or buckets grouped by asset
-class. Run `bin/indmoney-probe networth_holdings` to see what the server
-actually sent — the dump it writes is what the candidate lists below
-should be tightened against.
+The field names here were read off the live server, not off the vendor's
+page, which documents none of them:
+
+  networth_snapshot  total_invested, total_current_value, total_networth,
+                     investments[] per asset_type, assets[] by
+                     assetclass_l2, market_cap[], liabilities{}
+  networth_holdings  one asset type per call. holdings[] of
+                     investment_code, investment, asset_type,
+                     assetclass_l2, invested_amount, market_value,
+                     holding_percent, total_pnl, pnl_per, total_units,
+                     unit_price, broker, market_cap, one_day_change
+
+They will still drift, so nothing is indexed directly: every value goes
+through `pick`, which tries the name seen plus the plausible
+alternatives, ignoring case and underscores, and `rows` copes with a
+bare list, a wrapper object, or buckets grouped by asset class. Run
+`bin/indmoney-probe networth_holdings '{"asset_type":"MF"}'` to see what
+arrived today.
 
 The one thing this module refuses to do is shrug. A response it cannot
 read raises, rather than saving an empty portfolio: a net worth that
@@ -25,15 +35,57 @@ from .guard import FetchError
 # rather than inventing a bucket.
 KINDS = {
     "mf": "mf", "mutualfund": "mf", "mutualfunds": "mf", "mutual_fund": "mf", "sip": "mf",
-    "equity": "equity", "stock": "equity", "stocks": "equity", "indianstocks": "equity",
-    "indian_equity": "equity", "nse": "equity", "bse": "equity",
-    "usstocks": "us_equity", "us_equity": "us_equity", "usequity": "us_equity", "us": "us_equity",
+    "equity": "equity", "stock": "equity", "stocks": "equity", "indstock": "equity",
+    "indianstocks": "equity", "indian_equity": "equity", "nse": "equity", "bse": "equity",
+    "usstock": "us_equity", "usstocks": "us_equity", "us_equity": "us_equity",
+    "usequity": "us_equity", "us": "us_equity",
     "etf": "etf", "bond": "bond", "bonds": "bond", "debt": "bond",
-    "epf": "epf", "pf": "epf", "nps": "nps", "fd": "fd", "fixeddeposit": "fd", "deposits": "fd",
+    "epf": "epf", "pf": "epf", "nps": "nps", "ppf": "ppf",
+    "fd": "fd", "rd": "fd", "fixeddeposit": "fd", "deposits": "fd",
     "gold": "gold", "digitalgold": "gold", "crypto": "crypto", "reit": "reit", "invit": "reit",
-    "pms": "pms", "aif": "aif",
-    "cash": "cash", "savings": "cash", "liquid": "cash", "bank": "cash",
+    "pms": "pms", "aif": "aif", "insurance": "insurance", "vehicle": "vehicle", "re": "real_estate",
+    "cash": "cash", "sa": "cash", "savings": "cash", "liquid": "cash", "bank": "cash",
+    "usstockwallet": "cash",
 }
+
+# The snapshot names an asset type one way and the holdings tool takes
+# another (the snapshot says STOCK, the tool wants IND_STOCK), and some
+# have no holdings call at all. Each entry is
+# (asset_type for networth_holdings or None, label for a synthesised row).
+ASSET_TYPES = {
+    "MF": ("MF", "Mutual funds"),
+    "STOCK": ("IND_STOCK", "Indian stocks"),
+    "IND_STOCK": ("IND_STOCK", "Indian stocks"),
+    "US_STOCK": ("US_STOCK", "US stocks"),
+    "US_STOCK_WALLET": (None, "US wallet"),
+    "EPF": ("EPF", "EPF"),
+    "NPS": ("NPS", "NPS"),
+    "PPF": ("PPF", "PPF"),
+    "CRYPTO": ("CRYPTO", "Crypto"),
+    "BOND": ("BOND", "Bonds"),
+    "FD": ("FD", "Fixed deposits"),
+    "RD": ("RD", "Recurring deposits"),
+    "SA": ("SA", "Savings"),
+    "AIF": ("AIF", "AIF"),
+    "PMS": ("PMS", "PMS"),
+    "INSURANCE": ("INSURANCE", "Insurance"),
+    "VEHICLE": ("VEHICLE", "Vehicles"),
+    "RE": ("RE", "Real estate"),
+}
+
+
+def held_asset_types(snapshot_payload) -> list[tuple[str, dict]]:
+    """(asset type as the snapshot names it, that row) for everything
+    with money in it. Nothing is fetched for an asset type the account
+    does not hold -- the per-user rate limit is real and an empty call
+    buys nothing."""
+    out = []
+    for row in rows(snapshot_payload, "investments"):
+        name = pick(row, "asset_type", "assetType", "type")
+        value = number(pick(row, "current_value", "currentValue", "market_value"))
+        if name and value:
+            out.append((str(name).strip().upper(), row))
+    return out
 
 _NUMBER = re.compile(r"-?[\d,]+(?:\.\d+)?")
 
@@ -115,42 +167,46 @@ def kind_of(row, fallback="other") -> str:
     return KINDS.get(_norm(raw), fallback) if raw else fallback
 
 
-def instrument_id(kind: str, isin, symbol, name, exchange=None) -> str:
-    """A key that survives a rename. ISIN first because it is the one
-    identifier a fund keeps when its name changes, which they do."""
-    if isin:
-        return f"{'MF' if kind == 'mf' else 'EQ'}|{str(isin).strip().upper()}"
-    if symbol:
-        prefix = "US" if kind == "us_equity" else "EQ"
-        venue = f"{str(exchange).strip().upper()}|" if exchange and kind not in ("us_equity", "mf") else ""
-        return f"{prefix}|{venue}{str(symbol).strip().upper()}"
-    return f"{kind.upper()}|{_norm(name) or 'unknown'}"
+def instrument_id(asset_type, code, name, kind: str) -> str:
+    """A key that survives a rename.
+
+    INDmoney sends no ISIN and no ticker, but it does send
+    `investment_code` -- "1001" for a fund, "INDS00001" for a stock --
+    which is its own stable handle and is what `get_mf_funds_details`
+    takes back. Scoped by asset type, since the two numbering schemes
+    are unrelated. Falling back to the name is a last resort: a renamed
+    fund then reads as a new position and an exit of the old one.
+    """
+    scope = str(asset_type or kind or "OTHER").strip().upper()
+    if code:
+        return f"{scope}|{str(code).strip()}"
+    return f"{scope}|{_norm(name) or 'unknown'}"
 
 
-def holding(row: dict) -> dict | None:
+def holding(row: dict, asset_type: str | None = None) -> dict | None:
     """One row of networth_holdings, in the shape record_snapshot takes."""
-    name = pick(row, "name", "instrumentName", "schemeName", "securityName", "displayName",
-                "companyName", "title", "scheme")
+    name = pick(row, "investment", "name", "instrumentName", "schemeName", "securityName",
+                "displayName", "companyName", "title")
     if not name:
         return None
-    kind = kind_of(row)
-    isin = pick(row, "isin", "isinCode")
-    symbol = pick(row, "symbol", "ticker", "tradingSymbol", "scripCode", "securityId")
-    exchange = pick(row, "exchange", "venue")
+    raw_type = str(pick(row, "asset_type", "assetType", default=asset_type or "") or "").strip().upper()
+    kind = KINDS.get(_norm(raw_type)) or kind_of(row)
+    code = pick(row, "investment_code", "investmentCode", "scheme_code", "id", "securityId")
 
-    units = number(pick(row, "units", "quantity", "qty", "totalQty", "shares", "holdingUnits", "balanceUnits"))
-    price = number(pick(row, "nav", "currentNav", "ltp", "lastTradedPrice", "currentPrice",
-                        "marketPrice", "price"))
-    invested = number(pick(row, "invested", "investedValue", "investedAmount", "totalInvested",
-                           "costValue", "buyValue", "purchaseValue"))
-    value = number(pick(row, "currentValue", "marketValue", "value", "presentValue", "currentAmount"))
-    avg_cost = number(pick(row, "avgPrice", "averagePrice", "avgCost", "averageCost", "buyAvg", "avgNav"))
-    pnl = number(pick(row, "pnl", "profitLoss", "unrealizedPnl", "gain", "totalGain", "absoluteGain",
-                      "returns", "totalReturns"))
-    pnl_pct = number(pick(row, "pnlPercent", "returnPercent", "absoluteReturnPercent", "gainPercent",
-                          "totalReturnsPercentage"))
-    xirr = number(pick(row, "xirr", "xirrPercent", "annualisedReturn", "annualizedReturn", "cagr"))
-    day_change = number(pick(row, "dayChange", "dayPnl", "todayChange", "dayGain", "oneDayChange"))
+    units = number(pick(row, "total_units", "units", "quantity", "qty", "shares"))
+    price = number(pick(row, "unit_price", "nav", "ltp", "currentPrice", "marketPrice", "price"))
+    invested = number(pick(row, "invested_amount", "invested", "investedValue", "investedAmount",
+                           "costValue", "buyValue"))
+    value = number(pick(row, "market_value", "currentValue", "marketValue", "value", "presentValue"))
+    pnl = number(pick(row, "total_pnl", "pnl", "profitLoss", "unrealizedPnl", "gain", "totalGain"))
+    pnl_pct = number(pick(row, "pnl_per", "pnlPercent", "returnPercent", "gainPercent"))
+    day_change = number(pick(row, "one_day_change", "dayChange", "dayPnl", "todayChange"))
+    avg_cost = number(pick(row, "avg_price", "avgPrice", "averagePrice", "avgCost", "buyAvg"))
+    xirr = number(pick(row, "xirr", "xirrPercent", "annualisedReturn", "cagr"))
+    # Large / mid / small for a directly held stock. The nearest thing to
+    # a category the holdings call gives, and the only one for stocks --
+    # a fund's real category arrives later, from get_mf_funds_details.
+    cap = pick(row, "market_cap", "marketCap")
 
     # Fill in what follows from the rest rather than leaving a hole the
     # widget would have to render as a dash.
@@ -168,55 +224,93 @@ def holding(row: dict) -> dict | None:
         pnl_pct = round(pnl / invested * 100, 2)
 
     return {
-        "id": instrument_id(kind, isin, symbol, name, exchange),
+        "id": instrument_id(raw_type or asset_type, code, name, kind),
         "kind": kind,
         "name": str(name).strip(),
-        "isin": str(isin).strip().upper() if isin else None,
-        "symbol": str(symbol).strip().upper() if symbol else None,
-        "category": pick(row, "subCategory", "fundCategory", "schemeCategory", "sector", "planCategory"),
-        "amc": pick(row, "amc", "amcName", "fundHouse", "issuer") or (
-            str(exchange).strip().upper() if exchange else None),
+        "isin": None,
+        "symbol": None,
+        "category": _title(cap) if cap else None,
+        "amc": None,
         "currency": pick(row, "currency", default="USD" if kind == "us_equity" else "INR"),
-        "ind_key": pick(row, "indKey", "ind_key", "id", "instrumentId", "securityId"),
-        "broker": str(pick(row, "broker", "brokerName", "platform", "source", "accountName",
-                           default="") or "").strip(),
+        "ind_key": str(code).strip() if code else None,
+        "broker": str(pick(row, "broker", "brokerName", "platform", "source", default="") or "").strip(),
         "units": units, "avg_cost": avg_cost, "invested": invested, "price": price,
         "value": value, "pnl": pnl, "pnl_pct": pnl_pct, "xirr": xirr, "day_change": day_change,
     }
 
 
-def totals(payload) -> dict:
-    """networth_snapshot, flattened. The server nests the figures under
-    one of a few wrappers depending on the tool, so look inside first."""
-    body = payload if isinstance(payload, dict) else {}
-    for wrapper in ("netWorth", "networth", "summary", "data", "total", "overview"):
-        inner = pick(body, wrapper)
-        if isinstance(inner, dict):
-            body = {**inner, **{k: v for k, v in body.items() if not isinstance(v, (dict, list))}}
-            break
+def _title(text) -> str:
+    """"large" -> "Large cap", "flexi cap" -> "Flexi Cap"."""
+    words = str(text).strip().replace("_", " ").split()
+    if len(words) == 1 and words[0].lower() in ("large", "mid", "small", "micro"):
+        words.append("cap")
+    return " ".join(w.capitalize() for w in words)
+
+
+def synthetic_holding(asset_type: str, row: dict) -> dict | None:
+    """An asset type the holdings call cannot itemise -- the US wallet's
+    cash, say -- still holds money, and leaving it out would make the
+    holdings disagree with the net worth they are supposed to add up to.
+    One row stands in for it, from the snapshot's own figures.
+    """
+    value = number(pick(row, "current_value", "currentValue"))
+    if not value:
+        return None
+    invested = number(pick(row, "invested_value", "investedValue"))
+    label = ASSET_TYPES.get(asset_type, (None, asset_type.replace("_", " ").title()))[1]
+    pnl = number(pick(row, "return"))
+    if pnl is None and invested is not None:
+        pnl = round(value - invested, 2)
     return {
-        "net_worth": number(pick(body, "netWorth", "totalNetWorth", "netWorthValue", "total")),
-        "assets": number(pick(body, "assets", "totalAssets", "assetValue")),
-        "liabilities": number(pick(body, "liabilities", "totalLiabilities", "debt", "totalDebt")),
-        "invested": number(pick(body, "invested", "totalInvested", "investedValue", "investedAmount")),
-        "value": number(pick(body, "currentValue", "totalCurrentValue", "marketValue", "portfolioValue")),
-        "pnl": number(pick(body, "pnl", "totalGain", "totalReturns", "unrealizedPnl", "absoluteGain")),
-        "day_change": number(pick(body, "dayChange", "todayChange", "dayPnl", "oneDayChange")),
-        "xirr": number(pick(body, "xirr", "annualisedReturn", "annualizedReturn", "cagr")),
+        "id": f"{asset_type}|total",
+        "kind": KINDS.get(_norm(asset_type), "other"),
+        "name": label,
+        "isin": None, "symbol": None, "category": None, "amc": None, "currency": "INR",
+        "ind_key": None, "broker": "",
+        "units": None, "avg_cost": None, "invested": invested, "price": None,
+        "value": value, "pnl": pnl,
+        "pnl_pct": number(pick(row, "return_percentage", "returnPercentage")),
+        "xirr": None, "day_change": None,
+    }
+
+
+def totals(payload) -> dict:
+    """networth_snapshot, flattened."""
+    body = payload if isinstance(payload, dict) else {}
+    liabilities = pick(body, "liabilities")
+    if isinstance(liabilities, dict):
+        owed = number(pick(liabilities, "total", "total_loan_balance"))
+    else:
+        owed = number(liabilities)
+    return {
+        "net_worth": number(pick(body, "total_networth", "netWorth", "totalNetWorth", "total")),
+        "assets": number(pick(body, "total_current_value", "assets", "totalAssets")),
+        "liabilities": owed,
+        "invested": number(pick(body, "total_invested", "invested", "totalInvested")),
+        "value": number(pick(body, "total_current_value", "currentValue", "marketValue")),
+        "pnl": number(pick(body, "total_return", "pnl", "totalGain", "totalReturns")),
+        "day_change": number(pick(body, "one_day_change", "dayChange", "todayChange")),
+        "xirr": number(pick(body, "xirr", "annualisedReturn", "cagr")),
     }
 
 
 def allocation(payload) -> list[dict]:
+    """The split by asset class. It comes free inside networth_snapshot
+    (`assets`), so networth_allocation_breakdown is never called: that
+    tool answers one asset type at a time and would be one round trip per
+    class to rebuild what is already here."""
     buckets = []
-    for row in rows(payload, "allocation", "allocations", "assetAllocation", "breakdown"):
-        label = pick(row, "bucket", "assetClass", "asset_class", "category", "name", "type", "label", "_group")
-        value = number(pick(row, "value", "currentValue", "amount", "marketValue", "total"))
+    for row in rows(payload, "assets", "allocation", "allocations", "assetAllocation", "breakdown"):
+        label = pick(row, "assetclass_l2", "bucket", "assetClass", "asset_class", "category",
+                     "name", "type", "label", "_group")
+        value = number(pick(row, "current_value", "value", "currentValue", "amount", "marketValue"))
         if not label or value is None:
             continue
         buckets.append({
             "bucket": str(label).strip(),
             "value": value,
-            "pct": number(pick(row, "percent", "percentage", "pct", "share", "weight", "allocationPercent")),
+            "pct": number(pick(row, "progress_value_percentage", "percent", "percentage", "pct",
+                               "share", "weight", "allocationPercent")),
         })
     total = sum(b["value"] for b in buckets if b["value"])
     for bucket in buckets:
@@ -226,35 +320,61 @@ def allocation(payload) -> list[dict]:
 
 
 def snapshot(responses: dict, as_of: str | None = None, fetched_at: str | None = None) -> dict:
-    """`responses` is {tool name: whatever that tool returned}."""
+    """`responses` is {"networth_snapshot": ..., "holdings": {ASSET_TYPE: ...}}.
+
+    Holdings come one asset type per call, so they are stitched back
+    together here; an asset type the tool cannot itemise contributes one
+    synthesised row instead, so the parts still add up to the whole.
+    """
+    overall = responses.get("networth_snapshot")
+    by_type = responses.get("holdings") or {}
+
     holdings, skipped = [], 0
-    for row in rows(responses.get("networth_holdings"), "holdings"):
-        parsed = holding(row)
-        if parsed and parsed["value"] is not None:
-            holdings.append(parsed)
-        else:
-            skipped += 1
+    itemised = set()
+    for asset_type, payload in by_type.items():
+        found = False
+        for row in rows(payload, "holdings"):
+            parsed = holding(row, asset_type)
+            if parsed and parsed["value"] is not None:
+                holdings.append(parsed)
+                found = True
+            else:
+                skipped += 1
+        if found:
+            itemised.add(asset_type)
+
+    # Anything with money in it that produced no rows of its own.
+    for asset_type, row in held_asset_types(overall):
+        mapped = ASSET_TYPES.get(asset_type, (asset_type, asset_type))[0]
+        if mapped in itemised or asset_type in itemised:
+            continue
+        stand_in = synthetic_holding(asset_type, row)
+        if stand_in:
+            holdings.append(stand_in)
 
     if not holdings:
         raise FetchError(
             "INDmoney returned no holdings this fetch could read. Run bin/indmoney-probe "
-            "networth_holdings and tighten src/normalize.py against the dump it writes.")
+            "networth_holdings '{\"asset_type\":\"MF\"}' and tighten src/normalize.py "
+            "against the dump it writes.")
 
     holdings = _merge_duplicates(holdings)
     computed = {
         "invested": round(sum(h["invested"] or 0 for h in holdings), 2),
         "value": round(sum(h["value"] or 0 for h in holdings), 2),
     }
-    figures = {**computed, **{k: v for k, v in totals(responses.get("networth_snapshot")).items()
-                              if v is not None}}
+    figures = {**computed, **{k: v for k, v in totals(overall).items() if v is not None}}
     figures.setdefault("pnl", round(figures["value"] - figures["invested"], 2))
+    if figures.get("day_change") is None:
+        moved = [h["day_change"] for h in holdings if h.get("day_change") is not None]
+        if moved:
+            figures["day_change"] = round(sum(moved), 2)
 
     return {
         "as_of": as_of or date.today().isoformat(),
         "fetched_at": fetched_at,
         "totals": figures,
-        "allocation": (allocation(responses.get("networth_allocation_breakdown"))
-                       or _allocation_from(holdings)),
+        "allocation": allocation(overall) or _allocation_from(holdings),
         "holdings": holdings,
         "raw": {name: payload for name, payload in responses.items() if payload is not None},
         "skipped": skipped,
@@ -292,9 +412,10 @@ def _allocation_from(holdings: list[dict]) -> list[dict]:
         by_kind[h["kind"]] = by_kind.get(h["kind"], 0.0) + (h["value"] or 0.0)
     total = sum(by_kind.values())
     labels = {"mf": "Mutual funds", "equity": "Stocks", "us_equity": "US stocks", "etf": "ETFs",
-              "bond": "Bonds", "epf": "EPF", "nps": "NPS", "fd": "Fixed deposits", "gold": "Gold",
-              "crypto": "Crypto", "reit": "REITs", "pms": "PMS", "aif": "AIF", "cash": "Cash",
-              "other": "Other"}
+              "bond": "Bonds", "epf": "EPF", "nps": "NPS", "ppf": "PPF", "fd": "Fixed deposits",
+              "gold": "Gold", "crypto": "Crypto", "reit": "REITs", "pms": "PMS", "aif": "AIF",
+              "insurance": "Insurance", "vehicle": "Vehicles", "real_estate": "Real estate",
+              "cash": "Cash", "other": "Other"}
     return [{"bucket": labels.get(kind, kind.title()), "value": round(value, 2),
              "pct": round(value / total * 100, 2) if total else 0.0}
             for kind, value in sorted(by_kind.items(), key=lambda kv: -kv[1])]

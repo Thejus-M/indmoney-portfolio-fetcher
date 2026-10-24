@@ -47,10 +47,21 @@ $ curl -s https://mcp.indmoney.com/.well-known/oauth-authorization-server
 {"issuer":"https://mcp.indmoney.com/","authorization_endpoint":...,"registration_endpoint":...}
 ```
 
-Sessions do expire. When one does the fetch stops with exit code 2 and
-the message "Sign in once: bin/indmoney-login" — an `ActionNeeded`, the
-error type the shared `guard.py` never retries, because a retry loop
-against someone's bank login is how accounts get locked.
+The access token lasts an hour and the refresh token is **single-use**:
+every refresh issues a replacement and retires the one it used, so the
+new one has to be saved or the next run is locked out. The SDK does save
+it. What the SDK does *not* save is when the access token dies — it
+keeps that in memory — so a fresh process reads a missing expiry as "no
+expiry", sends an hour-old token, is told 401, and runs a full browser
+authorization while a perfectly good refresh token sits unused. So the
+expiry is stored here too and handed back to the provider on the way in
+(`auth.provider`). Without that, nothing about this is unattended.
+
+Sessions do eventually expire for real. When one does the fetch stops
+with exit code 2 and the message "Sign in once: bin/indmoney-login" — an
+`ActionNeeded`, the error type the shared `guard.py` never retries,
+because a retry loop against someone's bank login is how accounts get
+locked.
 
 ## Fetching
 
@@ -60,12 +71,27 @@ bin/indmoney-probe            # what tools the server actually offers
 bin/indmoney-probe networth_holdings   # and what one of them returns
 ```
 
-A run calls three tools — `networth_snapshot`,
-`networth_allocation_breakdown`, `networth_holdings` — then, unless
-`INDMONEY_ENRICH=0`, tops up fund categories and live prices in batches
-of ten (the server's documented cap) from `get_mf_funds_details`,
-`get_indian_stocks_details` and `get_us_stocks_details`. Enrichment is
-best effort: a rate limit there costs a category, never the fetch.
+A run calls `networth_snapshot` once, then `networth_holdings` once per
+asset type the account actually holds — that tool answers one type at a
+time, from a 16-value enum (`MF`, `IND_STOCK`, `US_STOCK`, `EPF`, …),
+and asking about an empty class buys nothing against a per-user rate
+limit. `networth_allocation_breakdown` is never called: it is also one
+asset type per call, and the snapshot already carries the whole split by
+asset class, the market-cap buckets and the liabilities.
+
+Then, unless `INDMONEY_ENRICH=0`, fund categories and houses are topped
+up ten at a time from `get_mf_funds_details`. `fund_ids` there is a
+comma-separated string, not a list — the server rejects a list — and the
+id it wants is the same `investment_code` the holdings row carried.
+Stocks need nothing: their rows already carry the live price, the day's
+move and a large/mid/small bucket. Enrichment is best effort; a rate
+limit costs a category, never the fetch.
+
+The three SIP tools (`mf_sips`, `indian_stocks_sips`, `us_stocks_sips`)
+are not called. They return only *currently active* SIPs and say so
+themselves in a `data_note` — no history, nothing to reconstruct a past
+instalment from — so the snapshot diff below remains the only source for
+what was actually bought and when.
 
 ## What it saves
 
@@ -85,9 +111,12 @@ fetcher uses, with `TXDB_HOME` pointing at the widget repo):
 - `indmoney_raw` — every response as it arrived, so a later idea can mine
   a field without another round trip.
 
-Money is INTEGER paise, as everywhere else in the database. Units, prices
-and rates are INTEGER at 1e-4: a NAV is quoted to four decimals and a
-fund holds fractional units, and paise would round both away.
+Money is INTEGER paise, as everywhere else in the database. Prices and
+rates are INTEGER at 1e-4 (a NAV has four decimals), and **units at
+1e-8**: INDmoney quotes a fractional US share to seven decimals
+(0.0071234 of Contoso), and rounding that to four moved a holding's
+value by over a percent — enough for the database's own
+units-times-price check to call it a mismatch, which it was.
 
 ## Portfolio "transactions" are worked out, not read
 

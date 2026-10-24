@@ -20,6 +20,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import urllib.parse
 import webbrowser
 from contextlib import suppress
@@ -78,7 +79,16 @@ class FileTokenStorage:
     async def set_tokens(self, tokens: OAuthToken) -> None:
         data = self._load()
         data["tokens"] = tokens.model_dump(mode="json")
+        # When the access token dies, as a wall-clock time. The SDK keeps
+        # that in memory only, so without it here every run after the
+        # first hour would look valid, be rejected, and fall back to the
+        # browser -- see provider() below.
+        data["expires_at"] = (time.time() + tokens.expires_in) if tokens.expires_in else None
         self._save(data)
+
+    def expires_at(self) -> float | None:
+        value = self._load().get("expires_at")
+        return float(value) if isinstance(value, (int, float)) else None
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
         raw = self._load().get("client_info")
@@ -160,7 +170,8 @@ async def _refuse_browser(authorization_url: str) -> None:
 
 def provider(interactive: bool, storage: FileTokenStorage | None = None) -> OAuthClientProvider:
     """`interactive=True` may open a browser; False never will."""
-    return OAuthClientProvider(
+    storage = storage or FileTokenStorage()
+    client = OAuthClientProvider(
         server_url=config.MCP_URL,
         client_metadata=OAuthClientMetadata(
             client_name=config.CLIENT_NAME,
@@ -169,7 +180,26 @@ def provider(interactive: bool, storage: FileTokenStorage | None = None) -> OAut
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
         ),
-        storage=storage or FileTokenStorage(),
+        storage=storage,
         redirect_handler=_open_browser if interactive else _refuse_browser,
         callback_handler=_wait_for_callback,
     )
+
+    # Tell the provider when the saved access token dies.
+    #
+    # The SDK tracks that in `context.token_expiry_time`, which it only
+    # ever sets from a token response it saw itself. A process that loads
+    # a token from disk therefore starts with None, and is_token_valid()
+    # reads None as "no known expiry, so it is fine" -- so it sends an
+    # hour-old token, the server answers 401, and the 401 path runs a
+    # full authorization rather than a refresh. The refresh token was
+    # good the whole time; nothing ever offered it.
+    #
+    # Reaching into `.context` is reaching into an internal, so it is
+    # guarded: a future SDK that drops the attribute loses the
+    # optimisation, not the fetch.
+    expiry = storage.expires_at()
+    context = getattr(client, "context", None)
+    if expiry is not None and hasattr(context, "token_expiry_time"):
+        context.token_expiry_time = expiry
+    return client

@@ -36,12 +36,18 @@ from txdb import portfolio  # noqa: E402
 
 STATUS_PATH = config.OUTPUT_DIR / "indmoney-fetch-status.json"
 
-# The three that make a portfolio. A tool the server has renamed is a
+# The two that make a portfolio. A tool the server has renamed is a
 # failed fetch with its real names printed, not a quietly empty one.
-REQUIRED_TOOLS = ("networth_snapshot", "networth_allocation_breakdown", "networth_holdings")
-# Nice to have: they fill a fund's category and a stock's live price.
-ENRICH_TOOLS = {"mf": "get_mf_funds_details", "equity": "get_indian_stocks_details",
-                "us_equity": "get_us_stocks_details"}
+#
+# networth_allocation_breakdown is deliberately not among them: it
+# answers one asset type at a time, and networth_snapshot already
+# carries the whole split by asset class, so calling it would be a round
+# trip per class to rebuild something already in hand.
+REQUIRED_TOOLS = ("networth_snapshot", "networth_holdings")
+# Nice to have: a fund's real category and fund house. Stocks need
+# nothing — their rows already carry the live price, the day's move and
+# a large/mid/small bucket.
+MF_DETAILS_TOOL = "get_mf_funds_details"
 
 
 def write_status(stage: str, message: str = "", qr: str = "", card: str = "", step: str = "") -> None:
@@ -68,19 +74,42 @@ async def _fetch() -> tuple[str, int, int]:
                              f"It offers: {', '.join(sorted(available))}.")
 
         write_status("reading-networth", "Reading net worth…")
-        responses = {
-            "networth_snapshot": await mcp_client.call(client, "networth_snapshot"),
-            "networth_allocation_breakdown": await mcp_client.call(client, "networth_allocation_breakdown"),
-        }
-        write_status("reading-holdings", "Reading holdings…")
-        responses["networth_holdings"] = await mcp_client.call(client, "networth_holdings")
+        overall = await mcp_client.call(client, "networth_snapshot")
 
-        snapshot = normalize.snapshot(responses, as_of=date.today().isoformat(),
-                                      fetched_at=datetime.now().isoformat(timespec="seconds"))
+        # Holdings come one asset type per call, and only for the types
+        # this account actually holds: the per-user rate limit is real,
+        # and asking about an empty asset class buys nothing.
+        held = normalize.held_asset_types(overall)
+        if not held:
+            raise FetchError("INDmoney's net worth snapshot listed no investments.")
 
-        if config.ENRICH:
-            write_status("enriching", "Filling in fund and stock detail…")
-            await _enrich(client, available, snapshot)
+        by_type: dict[str, object] = {}
+        wanted = []
+        for asset_type, _row in held:
+            mapped = normalize.ASSET_TYPES.get(asset_type, (asset_type, asset_type))[0]
+            if mapped and mapped not in wanted:
+                wanted.append(mapped)
+
+        for index, asset_type in enumerate(wanted, 1):
+            write_status("reading-holdings", f"Reading holdings {index}/{len(wanted)}…",
+                         step=asset_type)
+            try:
+                by_type[asset_type] = await mcp_client.call(
+                    client, "networth_holdings", {"asset_type": asset_type})
+            except FetchError as exc:
+                # One asset class failing should not cost the other five.
+                # It still counts: the synthesised row from the snapshot
+                # keeps that money in the total.
+                print(f"  (no holdings for {asset_type}: {exc.message})", flush=True)
+
+        snapshot = normalize.snapshot(
+            {"networth_snapshot": overall, "holdings": by_type},
+            as_of=date.today().isoformat(),
+            fetched_at=datetime.now().isoformat(timespec="seconds"))
+
+        if config.ENRICH and MF_DETAILS_TOOL in available:
+            write_status("enriching", "Filling in fund detail…")
+            await _enrich(client, snapshot)
 
     conn = store.conn()
     saved = portfolio.record_snapshot(conn, snapshot)
@@ -96,97 +125,71 @@ async def _fetch() -> tuple[str, int, int]:
         message += f" ({snapshot['skipped']} rows unreadable)"
     mismatch = portfolio.reconcile_summary(conn)
     if mismatch:
-        message += f"  ·  {mismatch}"
+        message += f"  \u00b7  {mismatch}"
     # fetch_runs counts rows added / rows saved; for a snapshot source both
     # are the holdings this run wrote.
     return message, saved, saved
 
 
-async def _enrich(client, available: set[str], snapshot: dict) -> None:
-    """Category, fund house and a live price, in batches of ten.
+async def _enrich(client, snapshot: dict) -> None:
+    """A fund's category and house, ten at a time.
 
     Best effort by design: the portfolio is already complete without it,
-    and a rate limit or a renamed argument should cost a category, not
-    the fetch. The argument name is read off the tool's own schema rather
-    than guessed, so a rename there is survivable too.
+    and a rate limit should cost a category, not the fetch. `fund_ids`
+    is a comma-separated string, not a list — the server rejects a list
+    outright — and the id it wants is the same `investment_code` the
+    holdings row carried.
     """
-    for kind, tool in ENRICH_TOOLS.items():
-        if tool not in available:
-            continue
-        targets = [h for h in snapshot["holdings"] if h["kind"] == kind]
-        if not targets:
-            continue
+    funds = [h for h in snapshot["holdings"] if h["kind"] == "mf" and h.get("ind_key")]
+    for start in range(0, len(funds), config.ENRICH_BATCH):
+        batch = funds[start:start + config.ENRICH_BATCH]
         try:
-            field, wants = await _enrich_argument(client, tool)
-        except FetchError:
+            payload = await mcp_client.call(
+                client, MF_DETAILS_TOOL,
+                {"fund_ids": ",".join(str(h["ind_key"]) for h in batch)})
+        except FetchError as exc:
+            print(f"  (skipping {MF_DETAILS_TOOL}: {exc.message})", flush=True)
+            return
+        _apply_fund_details(batch, payload)
+        snapshot.setdefault("raw", {})[f"{MF_DETAILS_TOOL}:{start}"] = payload
+
+
+def _apply_fund_details(batch: list[dict], payload) -> None:
+    """Match each answer back to the fund it was asked about, on the id
+    both sides carry. The response nests one level deeper than it looks:
+    data[] of {fund_id, data: {fund_detail: {...}}}."""
+    by_id: dict[str, dict] = {}
+    for entry in normalize.rows(payload, "data", "funds"):
+        fund_id = normalize.pick(entry, "fund_id", "fundId", "id")
+        detail = normalize.pick(entry, "data")
+        if isinstance(detail, dict):
+            detail = normalize.pick(detail, "fund_detail", "fundDetail") or detail
+        if fund_id and isinstance(detail, dict):
+            by_id[str(fund_id).strip()] = detail
+
+    for fund in batch:
+        detail = by_id.get(str(fund["ind_key"]).strip())
+        if not detail:
             continue
-        if not field:
-            continue
-
-        for start in range(0, len(targets), config.ENRICH_BATCH):
-            batch = targets[start:start + config.ENRICH_BATCH]
-            keys = [_enrich_key(h) for h in batch]
-            if not all(keys):
-                continue
-            try:
-                payload = await mcp_client.call(
-                    client, tool, {field: keys if wants == "array" else keys[0]})
-            except FetchError as exc:
-                print(f"  (skipping {tool}: {exc})", flush=True)
-                break
-            _apply_enrichment(batch, payload)
-            snapshot.setdefault("raw", {})[f"{tool}:{start}"] = payload
-
-
-async def _enrich_argument(client, tool: str) -> tuple[str | None, str]:
-    """Which argument the tool wants the instrument keys in."""
-    for descriptor in (await client.list_tools()).tools:
-        if descriptor.name != tool:
-            continue
-        schema = descriptor.inputSchema or {}
-        properties = schema.get("properties") or {}
-        required = schema.get("required") or list(properties)
-        for name in required:
-            spec = properties.get(name) or {}
-            if spec.get("type") == "array":
-                return name, "array"
-        return (required[0] if required else None), "scalar"
-    return None, "scalar"
-
-
-def _enrich_key(holding: dict) -> str | None:
-    return holding.get("ind_key") or holding.get("isin") or holding.get("symbol")
-
-
-def _apply_enrichment(batch: list[dict], payload) -> None:
-    """Match the answers back to the holdings they were asked about, on
-    whichever identifier both sides carry."""
-    by_key: dict[str, dict] = {}
-    for row in normalize.rows(payload, "funds", "stocks", "details", "instruments"):
-        for field in ("isin", "symbol", "ticker", "indKey", "ind_key", "id", "schemeCode"):
-            value = normalize.pick(row, field)
-            if value:
-                by_key[str(value).strip().upper()] = row
-
-    for holding in batch:
-        row = next((by_key[k.strip().upper()] for k in
-                    (holding.get("ind_key"), holding.get("isin"), holding.get("symbol"))
-                    if k and k.strip().upper() in by_key), None)
-        if not row:
-            continue
-        holding["category"] = holding["category"] or normalize.pick(
-            row, "category", "schemeCategory", "subCategory", "fundCategory", "sector")
-        holding["amc"] = holding["amc"] or normalize.pick(row, "amc", "amcName", "fundHouse", "issuer")
-        price = normalize.number(normalize.pick(row, "nav", "ltp", "lastTradedPrice", "currentPrice", "price"))
-        if price:
-            holding["price"] = price
-            if holding.get("units"):
-                holding["value"] = round(holding["units"] * price, 2)
-                if holding.get("invested") is not None:
-                    holding["pnl"] = round(holding["value"] - holding["invested"], 2)
-        day_change = normalize.number(normalize.pick(row, "dayChange", "change", "oneDayChange"))
-        if day_change is not None and holding.get("day_change") is None and holding.get("units"):
-            holding["day_change"] = round(holding["units"] * day_change, 2)
+        category = normalize.pick(detail, "category", "schemeCategory", "sub_category")
+        if category:
+            fund["category"] = normalize._title(category)
+        ranking = normalize.pick(detail, "ind_ranking")
+        if isinstance(ranking, dict):
+            # "Equity" / "flexi cap" — the house's own grouping, which is
+            # what the overlap line counts.
+            fund["category"] = fund["category"] or normalize._title(
+                normalize.pick(ranking, "ranking_sub_category", "ranking_category") or "")
+        short = normalize.pick(detail, "fund_app_short_name", "name")
+        if short:
+            # "DEMO Flexi Cap Fund" rather than "DEMO Flexi Cap Fund
+            # -Direct Plan - Growth Option": the plan and the option are
+            # the same on every row and only cost the name its width.
+            fund["name"] = str(short).strip()
+            fund["amc"] = fund["amc"] or str(short).strip().split()[0]
+        nav = normalize.number(normalize.pick(detail, "nav"))
+        if nav and fund.get("units"):
+            fund["price"] = nav
 
 
 def _rupees(amount) -> str:
